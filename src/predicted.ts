@@ -2,6 +2,7 @@ export interface VenueInstrument {
   symbol: string;
   asset_class: string;
   status: string;
+  tradable?: boolean;
   min_qty?: string;
   qty_increment?: string;
   min_notional?: string;
@@ -11,8 +12,25 @@ export interface VenuePosition {
   symbol: string;
   asset_class: string;
   qty: string;
-  avg_cost: string;
+  avg_cost?: string;
+  avg_entry_price?: string;
   market_price?: string;
+  current_price?: string;
+}
+
+export interface RaceWindowResponse {
+  gates?: {
+    window_fills?: number;
+    orders_accepted?: number;
+    tagged_orders?: number;
+    out_of_class_fills?: number;
+    pre_window_fills?: number;
+  };
+  summary?: {
+    end_equity?: string;
+    total_return?: string;
+    mppm_gamma10?: string;
+  };
 }
 
 export interface VenueWallet {
@@ -92,18 +110,19 @@ export class PredictedVenueClient {
   }
 
   async fetchOpenPositions(): Promise<VenuePosition[]> {
-    const res = await this.sendJson<{ positions: VenuePosition[] }>('GET', '/v1/positions');
-    return (res.positions ?? []).filter((p) => p.asset_class === 'crypto' && Number(p.qty) > 0);
+    const res = await this.sendJson<{ items?: VenuePosition[]; positions?: VenuePosition[] }>('GET', '/v1/positions');
+    const list = res.items ?? res.positions ?? [];
+    return list.filter((p) => p.asset_class === 'crypto' && Number(p.qty) > 0);
   }
 
   async fetchTradableCryptoInstruments(): Promise<Map<string, VenueInstrument>> {
-    const res = await this.sendJson<{ instruments: VenueInstrument[] }>(
+    const res = await this.sendJson<{ items?: VenueInstrument[]; instruments?: VenueInstrument[] }>(
       'GET',
-      '/v1/instruments?asset_class=crypto&status=active',
+      '/v1/instruments?asset_class=crypto&limit=100',
     );
     const map = new Map<string, VenueInstrument>();
-    for (const item of res.instruments ?? []) {
-      if (item.asset_class === 'crypto' && item.status === 'active') {
+    for (const item of res.items ?? res.instruments ?? []) {
+      if (item.asset_class === 'crypto' && item.status === 'active' && item.tradable !== false) {
         map.set(item.symbol, item);
       }
     }
@@ -111,13 +130,16 @@ export class PredictedVenueClient {
   }
 
   async fetchRecentOrders(limit = 200): Promise<VenueOrderRecord[]> {
-    const res = await this.sendJson<{ orders: VenueOrderRecord[] }>('GET', `/v1/orders?limit=${limit}`);
-    return res.orders ?? [];
+    const res = await this.sendJson<{ items?: VenueOrderRecord[]; orders?: VenueOrderRecord[] }>(
+      'GET',
+      `/v1/orders?limit=${limit}`,
+    );
+    return res.items ?? res.orders ?? [];
   }
 
-  async fetchRaceWindowSummary(handle: string, fromIso: string, toIso: string): Promise<Record<string, unknown>> {
+  async fetchRaceWindowSummary(handle: string, fromIso: string, toIso: string): Promise<RaceWindowResponse> {
     const q = `from=${encodeURIComponent(fromIso)}&to=${encodeURIComponent(toIso)}&class=crypto`;
-    return this.sendJson<Record<string, unknown>>('GET', `/v1/agents/${encodeURIComponent(handle)}/window?${q}`);
+    return this.sendJson<RaceWindowResponse>('GET', `/v1/agents/${encodeURIComponent(handle)}/window?${q}`);
   }
 
   async submitCryptoMarketOrder(args: {
@@ -135,7 +157,7 @@ export class PredictedVenueClient {
       side: args.side,
       type: 'market',
       qty: args.qty,
-      time_in_force: 'ioc',
+      time_in_force: 'gtc',
       client_order_id: args.clientOrderId,
     });
   }

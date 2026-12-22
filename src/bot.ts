@@ -60,7 +60,7 @@ async function clearContestActivityGates(
 ): Promise<void> {
   if (cp.gateSlicesCompleted) return;
   const win = await venue.fetchRaceWindowSummary(handle, CONTEST_START_ISO, CONTEST_END_ISO);
-  const fillsSoFar = Number(win.window_fills ?? 0);
+  const fillsSoFar = Number(win.gates?.window_fills ?? 0);
   const needed = Math.max(0, 12 - fillsSoFar);
 
   if (needed === 0) {
@@ -71,8 +71,8 @@ async function clearContestActivityGates(
 
   const feed = await loadUniverseMarketFeed();
   const btcMid = feed.get('BTC-USD')?.mid ?? 85_000;
-  // ~$45 BTC-USD micro-slice clears min_notional ($1) with <$0.05 fee per fill
-  const sliceQty = roundDownOrderQty(45 / btcMid, btcInst) ?? '0.0006';
+  // ~$8 BTC-USD micro-slice clears min_qty (0.00006) for <$0.01 fee per fill
+  const sliceQty = roundDownOrderQty(8 / btcMid, btcInst) ?? '0.0001';
   console.log(`[${new Date().toISOString()}] Clearing activity gate: executing ${needed} BTC-USD slices (qty=${sliceQty})`);
 
   const pairs = Math.ceil(needed / 2);
@@ -90,7 +90,10 @@ async function clearContestActivityGates(
     const positions = await venue.fetchOpenPositions();
     const btcPos = positions.find((p) => p.symbol === 'BTC-USD');
     if (btcPos && Number(btcPos.qty) > 0) {
-      const sellQty = roundDownOrderQty(Math.min(Number(sliceQty), Number(btcPos.qty)), btcInst) ?? btcPos.qty;
+      const sellQty =
+        i === pairs - 1
+          ? btcPos.qty
+          : roundDownOrderQty(Math.min(Number(sliceQty), Number(btcPos.qty)), btcInst) ?? btcPos.qty;
       const sellTag = allocateOrderTag(cp, stateFile);
       const sellRes = await venue.submitCryptoMarketOrder({
         symbol: 'BTC-USD',
@@ -105,9 +108,9 @@ async function clearContestActivityGates(
 
   const updated = await venue.fetchRaceWindowSummary(handle, CONTEST_START_ISO, CONTEST_END_ISO);
   console.log(
-    `[${new Date().toISOString()}] Gate status: window_fills=${String(updated.window_fills)} out_of_class=${String(updated.out_of_class_fills)}`,
+    `[${new Date().toISOString()}] Gate status: window_fills=${String(updated.gates?.window_fills)} tagged=${String(updated.gates?.tagged_orders)}/${String(updated.gates?.orders_accepted)} out_of_class=${String(updated.gates?.out_of_class_fills)}`,
   );
-  if (Number(updated.window_fills ?? 0) >= 10) {
+  if (Number(updated.gates?.window_fills ?? 0) >= 10) {
     cp.gateSlicesCompleted = true;
     saveCheckpoint(stateFile, cp);
   }
@@ -129,7 +132,8 @@ async function runRebalanceCycle(
   const posMap = new Map(positions.map((p) => [p.symbol, p]));
   let navNow = cashNow;
   for (const p of positions) {
-    const mark = feed.get(p.symbol)?.mid ?? Number(p.market_price ?? p.avg_cost);
+    const fallbackPx = Number(p.market_price ?? p.current_price ?? p.avg_cost ?? p.avg_entry_price ?? 0);
+    const mark = feed.get(p.symbol)?.mid ?? fallbackPx;
     navNow += Number(p.qty) * mark;
   }
 
@@ -151,12 +155,13 @@ async function runRebalanceCycle(
     const heldQty = Number(pos.qty);
     if (heldQty <= 0) continue;
 
-    const mid = feed.get(sym)?.mid ?? Number(pos.market_price ?? pos.avg_cost);
+    const fallbackPx = Number(pos.market_price ?? pos.current_price ?? pos.avg_cost ?? pos.avg_entry_price ?? 0);
+    const mid = feed.get(sym)?.mid ?? fallbackPx;
     if (!(mid > 0)) continue;
     const heldNotional = heldQty * mid;
     const targetWeight = plan.weightsBySymbol.get(sym) ?? 0;
     const currentWeight = heldNotional / navNow;
-    const entryCost = Number(pos.avg_cost);
+    const entryCost = Number(pos.avg_cost ?? pos.avg_entry_price ?? 0);
     const openRet = entryCost > 0 ? (mid - entryCost) / entryCost : 0;
     const stopTriggered = heldNotional >= 50 && openRet <= POSITION_HARD_STOP;
 
