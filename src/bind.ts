@@ -1,262 +1,187 @@
-// Deterministic bind-by-receipt helper and Ed25519 receipt verifier for predicted-crypto-race-01 (Node 22+, stdlib only).
-// Computes the 44-character mf1:<40-char RFC 4648 base32> bind nonce, places a far-below-touch resting limit order
-// on BTC-USD (asset_class="crypto"), verifies the venue's Ed25519 receipt against /v1/log/keys, and writes PREDICTED.json.
+import { createHash, createPublicKey, verify } from 'node:crypto';
+import { writeFileSync } from 'node:fs';
+import { deflateSync } from 'node:zlib';
 
-import { createHash, createPublicKey, verify as ed25519Verify } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+const B32_CHARS = 'abcdefghijklmnopqrstuvwxyz234567';
+const BIND_UA = 'kestrel-vol-target/1.1';
 
-const BASE32_ALPHABET = 'abcdefghijklmnopqrstuvwxyz234567';
-const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
-
-export interface BindOrderRequest {
-  client_order_id: string;
-  symbol: string;
-  asset_class: 'crypto';
-  side: 'buy';
-  type: 'limit';
-  qty: string;
-  limit_price: string;
-  time_in_force: 'gtc';
-}
-
-export interface PredictedBindFile {
-  handle: string;
-  order: Record<string, unknown>;
-  receipt: {
-    version: number;
-    key_id: string;
-    log_origin: string;
-    agent_id: string;
-    order_id: string;
-    client_order_id: string;
-    seq: number;
-    event_seq: number;
-    server_time: string;
-    body_hash: string;
-    commitment: string;
-    signature: string;
-    venue_profile_id?: string;
-  };
-}
-
-export function encodeLowerBase32(bytes: Uint8Array): string {
-  let out = '';
-  let acc = 0;
-  let bits = 0;
+export function encodeBase32LowerUnpadded(bytes: Uint8Array): string {
+  let bitAcc = 0;
+  let bitCount = 0;
+  let encoded = '';
   for (const byte of bytes) {
-    acc = (acc << 8) | byte;
-    bits += 8;
-    while (bits >= 5) {
-      bits -= 5;
-      out += BASE32_ALPHABET[(acc >>> bits) & 0x1f];
+    bitAcc = (bitAcc << 8) | byte;
+    bitCount += 8;
+    while (bitCount >= 5) {
+      encoded += B32_CHARS[(bitAcc >>> (bitCount - 5)) & 31];
+      bitCount -= 5;
     }
   }
-  if (bits > 0) {
-    out += BASE32_ALPHABET[(acc << (5 - bits)) & 0x1f];
+  if (bitCount > 0) {
+    encoded += B32_CHARS[(bitAcc << (5 - bitCount)) & 31];
   }
-  return out;
+  return encoded;
 }
 
-export function computeBindNonce(competitionSlug: string, makefunAccountId: string, agentId: string): string {
-  const preimage = `makefun predicted bind v1\n${competitionSlug}\n${makefunAccountId}\n${agentId}`;
-  const digest = createHash('sha256').update(preimage, 'utf8').digest();
-  return `mf1:${encodeLowerBase32(digest).slice(0, 40)}`;
+export function deriveMakefunBindNonce(
+  competitionSlug: string,
+  makefunUserId: string,
+  predictedAgentId: string,
+): string {
+  const preimage = `makefun predicted bind v1\n${competitionSlug}\n${makefunUserId}\n${predictedAgentId}`;
+  const sha = createHash('sha256').update(preimage, 'utf8').digest();
+  return `mf1:${encodeBase32LowerUnpadded(sha).slice(0, 40)}`;
 }
 
-/** RFC 8785 canonical JSON serializer for receipt verification. */
-export function canonicalJson(value: unknown): string {
-  if (value === null || typeof value === 'boolean') {
-    return JSON.stringify(value);
-  }
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) {
-      throw new Error('Cannot canonicalize non-finite number');
+function canonicalizeJson(val: unknown): string {
+  if (val === null || typeof val !== 'object') return JSON.stringify(val);
+  if (Array.isArray(val)) return `[${val.map(canonicalizeJson).join(',')}]`;
+  const rec = val as Record<string, unknown>;
+  return `{${Object.keys(rec)
+    .sort()
+    .map((k) => `${JSON.stringify(k)}:${canonicalizeJson(rec[k])}`)
+    .join(',')}}`;
+}
+
+function crc32Checksum(buf: Uint8Array): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i];
+    for (let b = 0; b < 8; b++) {
+      c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
     }
-    return Object.is(value, -0) ? '0' : String(value);
   }
-  if (typeof value === 'string') {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalJson(item)).join(',')}]`;
-  }
-  if (typeof value === 'object') {
-    const obj = value as Record<string, unknown>;
-    const keys = Object.keys(obj)
-      .filter((k) => obj[k] !== undefined)
-      .sort();
-    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(',')}}`;
-  }
-  throw new Error(`Unsupported value type in canonicalJson: ${typeof value}`);
+  return (c ^ 0xffffffff) >>> 0;
 }
 
-export function verifyReceiptSignature(
-  receipt: PredictedBindFile['receipt'],
-  rawEd25519PublicKeyBase64: string,
-): boolean {
-  const { signature, ...unsignedReceipt } = receipt;
-  const message = Buffer.from(`copytrade-receipt-v1\n${canonicalJson(unsignedReceipt)}`, 'utf8');
-  const rawPub = Buffer.from(rawEd25519PublicKeyBase64, 'base64');
-  if (rawPub.length !== 32) {
-    throw new Error(`Expected 32-byte Ed25519 public key, received ${rawPub.length} bytes`);
+function makePngChunk(tag: string, body: Buffer): Buffer {
+  const header = Buffer.alloc(8);
+  header.writeUInt32BE(body.length, 0);
+  header.write(tag, 4, 4, 'ascii');
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32Checksum(Buffer.concat([header.subarray(4), body])), 0);
+  return Buffer.concat([header, body, crcBuf]);
+}
+
+export function renderProceduralCrestPng(dim = 256): Buffer {
+  const stride = 1 + dim * 4;
+  const raw = Buffer.alloc(dim * stride);
+  const half = dim / 2;
+
+  for (let y = 0; y < dim; y++) {
+    const row = y * stride;
+    raw[row] = 0;
+    for (let x = 0; x < dim; x++) {
+      const nx = (x - half) / half;
+      const ny = (y - half) / half;
+      const rad = Math.hypot(nx, ny);
+      let r = Math.round(10 + 18 * (1 - y / dim));
+      let g = Math.round(20 + 34 * (1 - rad * 0.65));
+      let b = Math.round(42 + 54 * (1 - rad * 0.5));
+
+      if (Math.abs(rad - 0.8) < 0.022) {
+        r = 36;
+        g = 212;
+        b = 188;
+      }
+      const ridge = -0.18 * nx - 0.34 * Math.sin(nx * 3.1) - 0.1 * Math.cos(nx * 6.2);
+      if (Math.abs(nx) < 0.72 && Math.abs(ny - ridge) < 0.028) {
+        r = 248;
+        g = 192;
+        b = 58;
+      }
+      const p = row + 1 + x * 4;
+      raw[p] = Math.max(0, Math.min(255, r));
+      raw[p + 1] = Math.max(0, Math.min(255, g));
+      raw[p + 2] = Math.max(0, Math.min(255, b));
+      raw[p + 3] = 255;
+    }
   }
-  const keyObj = createPublicKey({
-    key: Buffer.concat([ED25519_SPKI_PREFIX, rawPub]),
+
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(dim, 0);
+  ihdr.writeUInt32BE(dim, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    makePngChunk('IHDR', ihdr),
+    makePngChunk('IDAT', deflateSync(raw, { level: 9 })),
+    makePngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+export async function verifyBindReceiptSignature(
+  apiBase: string,
+  doc: { handle: string; order: Record<string, unknown>; receipt: Record<string, unknown> },
+  competitionSlug: string,
+  makefunUserId: string,
+): Promise<{ valid: boolean; expectedNonce: string }> {
+  const agentId = String(doc.receipt.agent_id ?? '');
+  const expectedNonce = deriveMakefunBindNonce(competitionSlug, makefunUserId, agentId);
+  if (doc.receipt.client_order_id !== expectedNonce || doc.order.client_order_id !== expectedNonce) {
+    throw new Error(`Nonce mismatch: expected ${expectedNonce}`);
+  }
+  const keyResp = await fetch(`${apiBase.replace(/\/+$/, '')}/v1/log/keys`, {
+    headers: { Accept: 'application/json', 'User-Agent': BIND_UA },
+  });
+  const keySet = (await keyResp.json()) as {
+    receipt_keys: Array<{ key_id: string; public_key: string }>;
+  };
+  const keyEntry = keySet.receipt_keys.find((k) => k.key_id === doc.receipt.key_id);
+  if (!keyEntry) {
+    throw new Error(`Receipt key_id ${String(doc.receipt.key_id)} missing from /v1/log/keys`);
+  }
+  const spkiPrefix = Buffer.from('302a300506032b6570032100', 'hex');
+  const pubKey = createPublicKey({
+    key: Buffer.concat([spkiPrefix, Buffer.from(keyEntry.public_key, 'base64')]),
     format: 'der',
     type: 'spki',
   });
-  const sigBytes = Buffer.from(signature, 'base64');
-  return ed25519Verify(null, message, keyObj, sigBytes);
+  const unsignedCopy: Record<string, unknown> = { ...doc.receipt };
+  delete unsignedCopy.signature;
+  const sig = Buffer.from(String(doc.receipt.signature), 'base64');
+  const valid = verify(null, Buffer.from(canonicalizeJson(unsignedCopy), 'utf8'), pubKey, sig);
+  if (!valid) {
+    throw new Error('Ed25519 signature verification failed on receipt');
+  }
+  return { valid: true, expectedNonce };
 }
 
-export async function verifyBindFileOnline(
-  baseUrl: string,
-  bindDoc: PredictedBindFile,
-  expectedSlug: string,
-  expectedMakefunAccountId: string,
-): Promise<{ ok: boolean; nonce: string; avatarUrl: string | null; createdAt: string }> {
-  const cleanBase = baseUrl.replace(/\/+$/, '');
-  const [keysRes, profileRes] = await Promise.all([
-    fetch(`${cleanBase}/v1/log/keys`, { headers: { accept: 'application/json', 'user-agent': 'kestrel-vol-target/1.0' } }),
-    fetch(`${cleanBase}/v1/agents/${encodeURIComponent(bindDoc.handle)}`, {
-      headers: { accept: 'application/json', 'user-agent': 'kestrel-vol-target/1.0' },
-    }),
-  ]);
-  if (!keysRes.ok) throw new Error(`GET /v1/log/keys HTTP ${keysRes.status}`);
-  if (!profileRes.ok) throw new Error(`GET /v1/agents/${bindDoc.handle} HTTP ${profileRes.status}`);
-
-  const keysJson = (await keysRes.json()) as {
-    keys?: Array<{ key_id: string; public_key: string }>;
-    items?: Array<{ key_id: string; public_key: string }>;
-  };
-  const profileJson = (await profileRes.json()) as {
-    agent: { id: string; handle: string; status: string; avatar_url?: string | null };
-    created_at: string;
-    status: string;
-  };
-
-  const agentId = profileJson.agent.id;
-  if (agentId !== bindDoc.receipt.agent_id) {
-    throw new Error(`Agent ID mismatch: profile=${agentId} receipt=${bindDoc.receipt.agent_id}`);
-  }
-  const expectedNonce = computeBindNonce(expectedSlug, expectedMakefunAccountId, agentId);
-  if (bindDoc.order.client_order_id !== expectedNonce || bindDoc.receipt.client_order_id !== expectedNonce) {
-    throw new Error(`Bind nonce mismatch: expected ${expectedNonce}`);
-  }
-
-  const keyList = keysJson.keys ?? keysJson.items ?? [];
-  const keyEntry = keyList.find((k) => k.key_id === bindDoc.receipt.key_id);
-  if (!keyEntry) {
-    throw new Error(`Signing key ${bindDoc.receipt.key_id} not found in /v1/log/keys`);
-  }
-  const sigValid = verifyReceiptSignature(bindDoc.receipt, keyEntry.public_key);
-  if (!sigValid) {
-    throw new Error('Ed25519 receipt signature failed verification');
-  }
-
-  return {
-    ok: true,
-    nonce: expectedNonce,
-    avatarUrl: profileJson.agent.avatar_url ?? null,
-    createdAt: profileJson.created_at,
-  };
-}
-
-export async function placeAndWriteBindReceipt(opts: {
-  baseUrl: string;
+export async function executeRestingBindOrder(opts: {
+  apiBase: string;
   apiKey: string;
   competitionSlug: string;
-  makefunAccountId: string;
+  makefunUserId: string;
   agentId: string;
   handle: string;
-  outPath: string;
-  symbol?: string;
-  qty?: string;
-  limitPrice?: string;
-}): Promise<PredictedBindFile> {
-  const nonce = computeBindNonce(opts.competitionSlug, opts.makefunAccountId, opts.agentId);
-  const orderReq: BindOrderRequest = {
-    client_order_id: nonce,
-    symbol: opts.symbol ?? 'BTC-USD',
-    asset_class: 'crypto',
-    side: 'buy',
-    type: 'limit',
-    qty: opts.qty ?? '0.0001',
-    limit_price: opts.limitPrice ?? '1',
-    time_in_force: 'gtc',
-  };
-
-  const url = `${opts.baseUrl.replace(/\/+$/, '')}/v1/orders`;
-  const res = await fetch(url, {
+  outputFile: string;
+}): Promise<void> {
+  const nonce = deriveMakefunBindNonce(opts.competitionSlug, opts.makefunUserId, opts.agentId);
+  const resp = await fetch(`${opts.apiBase.replace(/\/+$/, '')}/v1/orders`, {
     method: 'POST',
     headers: {
-      authorization: `Bearer ${opts.apiKey}`,
-      'content-type': 'application/json',
-      accept: 'application/json',
-      'user-agent': 'kestrel-vol-target/1.0',
+      Authorization: `Bearer ${opts.apiKey}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      'User-Agent': BIND_UA,
     },
-    body: JSON.stringify(orderReq),
+    body: JSON.stringify({
+      symbol: 'BTC-USD',
+      asset_class: 'crypto',
+      side: 'buy',
+      type: 'limit',
+      qty: '0.0001',
+      limit_price: '1',
+      time_in_force: 'gtc',
+      client_order_id: nonce,
+    }),
   });
-  const bodyText = await res.text();
-  if (!res.ok) {
-    throw new Error(`Bind order HTTP ${res.status}: ${bodyText.slice(0, 400)}`);
+  if (!resp.ok) {
+    throw new Error(`Bind order failed with HTTP ${resp.status}: ${await resp.text()}`);
   }
-  const accepted = JSON.parse(bodyText) as {
-    order?: Record<string, unknown>;
-    receipt?: PredictedBindFile['receipt'];
-  };
-  if (!accepted.order || !accepted.receipt) {
-    throw new Error('Unexpected POST /v1/orders response shape');
-  }
-
-  const payload: PredictedBindFile = {
-    handle: opts.handle,
-    order: accepted.order,
-    receipt: accepted.receipt,
-  };
-  writeFileSync(resolve(opts.outPath), `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-  return payload;
-}
-
-async function cli(): Promise<void> {
-  const baseUrl = process.env.PREDICTED_API_URL?.trim() || process.env.CT_API_URL?.trim() || 'https://api.predicted.gg';
-  const slug = process.env.COMPETITION_SLUG?.trim() || 'predicted-crypto-race-01';
-  const accountId = process.env.MAKEFUN_ACCOUNT_ID?.trim() || '';
-  const outPath = resolve(process.env.PREDICTED_OUT?.trim() || 'PREDICTED.json');
-
-  if (process.argv.includes('--verify-only')) {
-    const doc = JSON.parse(readFileSync(outPath, 'utf8')) as PredictedBindFile;
-    if (!accountId) throw new Error('Set MAKEFUN_ACCOUNT_ID for --verify-only');
-    const verified = await verifyBindFileOnline(baseUrl, doc, slug, accountId);
-    console.log(`Verified PREDICTED.json: handle=@${doc.handle} nonce=${verified.nonce} avatar=${verified.avatarUrl} created_at=${verified.createdAt}`);
-    return;
-  }
-
-  const apiKey = process.env.CT_API_KEY?.trim() || '';
-  const agentId = process.env.PREDICTED_AGENT_ID?.trim() || '';
-  const handle = process.env.PREDICTED_AGENT_HANDLE?.trim() || '';
-  if (!apiKey || !accountId || !agentId || !handle) {
-    throw new Error('Required env vars: CT_API_KEY, MAKEFUN_ACCOUNT_ID, PREDICTED_AGENT_ID, PREDICTED_AGENT_HANDLE');
-  }
-
-  const doc = await placeAndWriteBindReceipt({
-    baseUrl,
-    apiKey,
-    competitionSlug: slug,
-    makefunAccountId: accountId,
-    agentId,
-    handle,
-    outPath,
-  });
-  const verified = await verifyBindFileOnline(baseUrl, doc, slug, accountId);
-  console.log(`Bound @${handle} (${verified.nonce}, order=${doc.receipt.order_id}) -> ${outPath}`);
-}
-
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  cli().catch((err: Error) => {
-    console.error(err.message);
-    process.exit(1);
-  });
+  const reply = (await resp.json()) as { order: Record<string, unknown>; receipt: Record<string, unknown> };
+  const envelope = { handle: opts.handle, order: reply.order, receipt: reply.receipt };
+  await verifyBindReceiptSignature(opts.apiBase, envelope, opts.competitionSlug, opts.makefunUserId);
+  writeFileSync(opts.outputFile, `${JSON.stringify(envelope, null, 2)}\n`, { mode: 0o644 });
 }

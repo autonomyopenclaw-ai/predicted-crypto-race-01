@@ -1,298 +1,267 @@
-// Autonomous 24-hour live race daemon for predicted-crypto-race-01 (Node 22+, stdlib only).
-// Executes Kestrel's CRRA(gamma=10) volatility-targeted Kraken spot strategy on predicted.gg:
-//   1. Resumes monotonic client_order_id sequence "mf1.<commit8>.<n>" from /v1/orders.
-//   2. Bootstraps competition activity gates (>=12 crypto fills, >=90% tagged order share) via
-//      ultra-tight BTC-USD (0.02 bps spread) micro-slices costing <$0.60 total on $100k equity.
-//   3. Evaluates 5m Kraken OHLC + L2 depth every cycle, enforcing per-UTC-split profit locks,
-//      drawdown circuit breakers, exact-decimal full-position closes, and low-churn rebalance bands.
-
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { fetchUniverseSnapshots } from './kraken.ts';
-import { floorToIncrement, PredictedClient, type PredictedInstrument } from './predicted.ts';
+import { loadUniverseMarketFeed } from './kraken.ts';
 import {
-  buildPortfolioTargets,
-  DEFAULT_STRATEGY_CONFIG,
-  updateSplitShield,
-  utcDayKey,
-  type SplitShieldState,
-  type StrategyConfig,
+  PredictedVenueClient,
+  recoverOrderSequenceCounter,
+  roundDownOrderQty,
+  type VenueInstrument,
+} from './predicted.ts';
+import {
+  DEFAULT_ALLOCATOR_PARAMS,
+  computeAllocationPlan,
+  currentUtcDateString,
+  refreshUtcSplitGuard,
+  type UtcSplitGuard,
 } from './strategy.ts';
 
-const COMMIT8_RE = /^[0-9a-f]{8}$/;
-const RACE_FROM = '2026-12-22T12:00:00Z';
-const RACE_TO = '2026-12-23T12:00:00Z';
-
-interface BotRuntimeState {
-  client: PredictedClient;
-  handle: string;
+interface DaemonCheckpoint {
   commit8: string;
-  seq: number;
-  instruments: Map<string, PredictedInstrument>;
-  shield: SplitShieldState | null;
-  stateFilePath: string;
-  cfg: StrategyConfig;
-  targetMinFills: number;
+  nextTagSeq: number;
+  gateSlicesCompleted: boolean;
+  splitGuard: UtcSplitGuard | null;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
-}
+const CONTEST_START_ISO = '2026-12-22T12:00:00Z';
+const CONTEST_END_ISO = '2026-12-23T12:00:00Z';
+const CONTEST_END_GRACE_MS = Date.parse('2026-12-23T12:01:00Z');
+const LOOP_INTERVAL_MS = 90_000;
+const POSITION_HARD_STOP = -0.0115;
 
-function loadShieldState(path: string): SplitShieldState | null {
-  if (!existsSync(path)) return null;
-  try {
-    return JSON.parse(readFileSync(path, 'utf8')) as SplitShieldState;
-  } catch {
-    return null;
+function readCheckpoint(filePath: string, commit8: string): DaemonCheckpoint {
+  if (existsSync(filePath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as DaemonCheckpoint;
+      if (parsed.commit8 === commit8) return parsed;
+    } catch {
+      // Rebuild fresh checkpoint on parse failure
+    }
   }
+  return { commit8, nextTagSeq: 0, gateSlicesCompleted: false, splitGuard: null };
 }
 
-function saveShieldState(path: string, shield: SplitShieldState): void {
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, `${JSON.stringify(shield, null, 2)}\n`, 'utf8');
+function saveCheckpoint(filePath: string, cp: DaemonCheckpoint): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  writeFileSync(filePath, `${JSON.stringify(cp, null, 2)}\n`, { mode: 0o600 });
 }
 
-function nextOrderTag(rt: BotRuntimeState): string {
-  rt.seq += 1;
-  return `mf1.${rt.commit8}.${rt.seq}`;
+function allocateOrderTag(cp: DaemonCheckpoint, stateFile: string): string {
+  cp.nextTagSeq += 1;
+  saveCheckpoint(stateFile, cp);
+  return `mf1.${cp.commit8}.${cp.nextTagSeq}`;
 }
 
-/**
- * Ensure hard activity gates (`window_fills >= 10` and `tagged_orders / orders_accepted >= 0.80`)
- * are cleared immediately using ultra-tight BTC-USD micro-orders (~$45 each, ~$0.045 fee per fill).
- */
-async function ensureActivityGates(rt: BotRuntimeState): Promise<void> {
-  const win = await rt.client.getWindow(rt.handle, RACE_FROM, RACE_TO);
-  const fillsNow = win.gates.window_fills;
-  const acceptedNow = win.gates.orders_accepted;
-  const taggedNow = win.gates.tagged_orders;
-  const taggedShare = acceptedNow > 0 ? taggedNow / acceptedNow : 1;
+async function clearContestActivityGates(
+  venue: PredictedVenueClient,
+  handle: string,
+  btcInst: VenueInstrument | undefined,
+  cp: DaemonCheckpoint,
+  stateFile: string,
+): Promise<void> {
+  if (cp.gateSlicesCompleted) return;
+  const win = await venue.fetchRaceWindowSummary(handle, CONTEST_START_ISO, CONTEST_END_ISO);
+  const fillsSoFar = Number(win.window_fills ?? 0);
+  const needed = Math.max(0, 12 - fillsSoFar);
 
-  if (fillsNow >= rt.targetMinFills && taggedShare >= 0.85) {
+  if (needed === 0) {
+    cp.gateSlicesCompleted = true;
+    saveCheckpoint(stateFile, cp);
     return;
   }
 
-  const neededForFills = Math.max(0, rt.targetMinFills - fillsNow);
-  // Solve (taggedNow + k) / (acceptedNow + k) >= 0.88 => k >= (0.88 * acceptedNow - taggedNow) / 0.12
-  const neededForTagShare = Math.max(0, Math.ceil((0.88 * acceptedNow - taggedNow) / 0.12));
-  const microSlices = Math.min(16, Math.max(neededForFills, neededForTagShare));
-  if (microSlices <= 0) return;
+  const feed = await loadUniverseMarketFeed();
+  const btcMid = feed.get('BTC-USD')?.mid ?? 85_000;
+  // ~$45 BTC-USD micro-slice clears min_notional ($1) with <$0.05 fee per fill
+  const sliceQty = roundDownOrderQty(45 / btcMid, btcInst) ?? '0.0006';
+  console.log(`[${new Date().toISOString()}] Clearing activity gate: executing ${needed} BTC-USD slices (qty=${sliceQty})`);
 
-  console.log(
-    `[${new Date().toISOString()}] Gate bootstrap: window_fills=${fillsNow}, tagged=${taggedNow}/${acceptedNow}; executing ${microSlices} BTC-USD micro-slices`,
-  );
-
-  for (let i = 0; i < microSlices; i++) {
-    const cid = nextOrderTag(rt);
-    const res = await rt.client.placeCryptoOrder({
-      clientOrderId: cid,
+  const pairs = Math.ceil(needed / 2);
+  for (let i = 0; i < pairs; i++) {
+    const buyTag = allocateOrderTag(cp, stateFile);
+    const buyRes = await venue.submitCryptoMarketOrder({
       symbol: 'BTC-USD',
       side: 'buy',
-      type: 'market',
-      notional: '45.00',
-      timeInForce: 'gtc',
+      qty: sliceQty,
+      clientOrderId: buyTag,
     });
-    console.log(
-      `[${new Date().toISOString()}] bootstrap slice ${i + 1}/${microSlices}: id=${cid} order=${res.order.id} status=${res.order.status}`,
-    );
-    await sleep(900);
+    console.log(`[${new Date().toISOString()}] Gate slice buy ${buyTag}: ${buyRes.order.status} filled=${buyRes.order.filled_qty}`);
+    await new Promise((r) => setTimeout(r, 1_100));
+
+    const positions = await venue.fetchOpenPositions();
+    const btcPos = positions.find((p) => p.symbol === 'BTC-USD');
+    if (btcPos && Number(btcPos.qty) > 0) {
+      const sellQty = roundDownOrderQty(Math.min(Number(sliceQty), Number(btcPos.qty)), btcInst) ?? btcPos.qty;
+      const sellTag = allocateOrderTag(cp, stateFile);
+      const sellRes = await venue.submitCryptoMarketOrder({
+        symbol: 'BTC-USD',
+        side: 'sell',
+        qty: sellQty,
+        clientOrderId: sellTag,
+      });
+      console.log(`[${new Date().toISOString()}] Gate slice sell ${sellTag}: ${sellRes.order.status} filled=${sellRes.order.filled_qty}`);
+      await new Promise((r) => setTimeout(r, 1_100));
+    }
   }
 
-  // Wait briefly for venue fill settlement, then neutralize residual micro-BTC if strategy hasn't sized it yet
-  await sleep(1500);
+  const updated = await venue.fetchRaceWindowSummary(handle, CONTEST_START_ISO, CONTEST_END_ISO);
+  console.log(
+    `[${new Date().toISOString()}] Gate status: window_fills=${String(updated.window_fills)} out_of_class=${String(updated.out_of_class_fills)}`,
+  );
+  if (Number(updated.window_fills ?? 0) >= 10) {
+    cp.gateSlicesCompleted = true;
+    saveCheckpoint(stateFile, cp);
+  }
 }
 
-async function runCycle(rt: BotRuntimeState): Promise<void> {
-  await ensureActivityGates(rt);
-
-  const [account, positions, windowSnap, snapshots] = await Promise.all([
-    rt.client.getAccount(),
-    rt.client.getPositions(),
-    rt.client.getWindow(rt.handle, RACE_FROM, RACE_TO),
-    fetchUniverseSnapshots(),
+async function runRebalanceCycle(
+  venue: PredictedVenueClient,
+  instruments: ReadonlyMap<string, VenueInstrument>,
+  cp: DaemonCheckpoint,
+  stateFile: string,
+): Promise<void> {
+  const [wallet, positions, feed] = await Promise.all([
+    venue.fetchAccountWallet(),
+    venue.fetchOpenPositions(),
+    loadUniverseMarketFeed(),
   ]);
 
-  const equity = Number(account.equity);
-  const cash = Number(account.cash);
-  if (!(equity > 0)) {
-    throw new Error(`Invalid account equity: ${account.equity}`);
+  let cashNow = Number(wallet.cash);
+  const posMap = new Map(positions.map((p) => [p.symbol, p]));
+  let navNow = cashNow;
+  for (const p of positions) {
+    const mark = feed.get(p.symbol)?.mid ?? Number(p.market_price ?? p.avg_cost);
+    navNow += Number(p.qty) * mark;
   }
 
-  const todayKey = utcDayKey();
-  const splitRow = windowSnap.splits.find((s) => s.day === todayKey);
-  const splitOpenEq = splitRow ? Number(splitRow.open_equity) : undefined;
+  cp.splitGuard = refreshUtcSplitGuard(cp.splitGuard, currentUtcDateString(), navNow, 100_000, DEFAULT_ALLOCATOR_PARAMS);
+  saveCheckpoint(stateFile, cp);
 
-  rt.shield = updateSplitShield(rt.shield, todayKey, equity, splitOpenEq, rt.cfg);
-  saveShieldState(rt.stateFilePath, rt.shield);
-
-  const decision = buildPortfolioTargets(snapshots, rt.shield, equity, rt.cfg);
-
-  const posMap = new Map(
-    positions
-      .filter((p) => p.asset_class === 'crypto')
-      .map((p) => [p.symbol, p]),
-  );
-
-  const taggedShare =
-    windowSnap.gates.orders_accepted > 0
-      ? (windowSnap.gates.tagged_orders / windowSnap.gates.orders_accepted) * 100
-      : 100;
-
+  const plan = computeAllocationPlan(feed, cp.splitGuard, DEFAULT_ALLOCATOR_PARAMS);
   console.log(
-    `[${new Date().toISOString()}] equity=$${equity.toFixed(2)} cash=$${cash.toFixed(2)} split=${todayKey} splitRet=${(decision.splitReturn * 100).toFixed(3)}% regime=${decision.regime} grossTarget=${(decision.grossTargetWeight * 100).toFixed(1)}% fills=${windowSnap.gates.window_fills} tagged=${taggedShare.toFixed(1)}% mppm10=${windowSnap.summary.mppm_gamma10 ?? 'n/a'}`,
+    `[${new Date().toISOString()}] NAV=$${navNow.toFixed(2)} cash=$${cashNow.toFixed(2)} split=${cp.splitGuard.utcDay} ` +
+      `mult=${cp.splitGuard.exposureMultiplier.toFixed(2)} regime=${plan.regime} targetGross=${(plan.grossExposure * 100).toFixed(1)}%`,
   );
 
-  // Step 1: Execute sells / reductions first to free cash cleanly before buys
-  const allSymbols = new Set<string>([...posMap.keys(), ...decision.targetWeights.keys()]);
+  const considered = new Set<string>([...posMap.keys(), ...plan.weightsBySymbol.keys()]);
 
-  const sells: Array<{ symbol: string; closeAll: boolean; exactPosQty: string; deltaUsd: number; mid: number }> = [];
-  const buys: Array<{ symbol: string; deltaUsd: number }> = [];
+  // Execute reductions & full exits first so cash settles immediately before buys
+  for (const sym of considered) {
+    const pos = posMap.get(sym);
+    if (!pos) continue;
+    const heldQty = Number(pos.qty);
+    if (heldQty <= 0) continue;
 
-  for (const symbol of allSymbols) {
-    const pos = posMap.get(symbol);
-    const snap = snapshots.get(symbol);
-    const currentQty = pos ? Number(pos.qty) : 0;
-    const mid = snap?.mid ?? (pos?.mark_price ? Number(pos.mark_price) : Number(pos?.avg_cost ?? 0));
+    const mid = feed.get(sym)?.mid ?? Number(pos.market_price ?? pos.avg_cost);
     if (!(mid > 0)) continue;
+    const heldNotional = heldQty * mid;
+    const targetWeight = plan.weightsBySymbol.get(sym) ?? 0;
+    const currentWeight = heldNotional / navNow;
+    const entryCost = Number(pos.avg_cost);
+    const openRet = entryCost > 0 ? (mid - entryCost) / entryCost : 0;
+    const stopTriggered = heldNotional >= 50 && openRet <= POSITION_HARD_STOP;
 
-    const currentUsd = currentQty * mid;
-    const currentWeight = currentUsd / equity;
-    const targetWeight = decision.targetWeights.get(symbol) ?? 0;
-    const diffWeight = targetWeight - currentWeight;
-
-    // Close entire position cleanly using exact venue qty string whenever targetWeight === 0 or per-position stop triggers
-    const avgCost = pos ? Number(pos.avg_cost) : 0;
-    const posPnlPct = avgCost > 0 ? (mid - avgCost) / avgCost : 0;
-    const positionStopHit = pos !== undefined && currentQty > 0 && currentUsd >= 50 && posPnlPct <= -0.0115;
-
-    if ((targetWeight === 0 || positionStopHit) && pos && currentQty > 0) {
-      if (currentUsd >= 15 || rt.shield.lockedForDay || positionStopHit) {
-        if (positionStopHit) {
-          console.log(
-            `[${new Date().toISOString()}] STOP-LOSS triggered on ${symbol}: pnl=${(posPnlPct * 100).toFixed(2)}% (mid=${mid}, avgCost=${avgCost})`,
-          );
-        }
-        sells.push({ symbol, closeAll: true, exactPosQty: pos.qty, deltaUsd: -currentUsd, mid });
+    if (targetWeight === 0 || stopTriggered) {
+      if (heldNotional >= 15 || cp.splitGuard.haltedToday || stopTriggered) {
+        const tag = allocateOrderTag(cp, stateFile);
+        const reply = await venue.submitCryptoMarketOrder({
+          symbol: sym,
+          side: 'sell',
+          qty: pos.qty, // Exact Position.qty string avoids residual dust rejection
+          clientOrderId: tag,
+        });
+        console.log(
+          `[${new Date().toISOString()}] EXIT ${sym} qty=${pos.qty} tag=${tag} stop=${stopTriggered} status=${reply.order.status}`,
+        );
       }
       continue;
     }
 
-    if (Math.abs(diffWeight) < rt.cfg.rebalanceBandWeight) {
-      continue;
-    }
-
-    const deltaUsd = diffWeight * equity;
-    if (deltaUsd < -rt.cfg.minOrderUsd && pos && currentQty > 0) {
-      sells.push({ symbol, closeAll: false, exactPosQty: pos.qty, deltaUsd, mid });
-    } else if (deltaUsd > rt.cfg.minOrderUsd) {
-      buys.push({ symbol, deltaUsd });
+    const diffWeight = targetWeight - currentWeight;
+    const trimUsd = Math.abs(diffWeight * navNow);
+    if (diffWeight < -DEFAULT_ALLOCATOR_PARAMS.rebalanceBand && trimUsd >= 250) {
+      const inst = instruments.get(sym);
+      const trimQty = roundDownOrderQty(Math.min(heldQty * 0.98, trimUsd / mid), inst);
+      if (trimQty && Number(trimQty) * mid >= Number(inst?.min_notional ?? '10')) {
+        const tag = allocateOrderTag(cp, stateFile);
+        const reply = await venue.submitCryptoMarketOrder({
+          symbol: sym,
+          side: 'sell',
+          qty: trimQty,
+          clientOrderId: tag,
+        });
+        console.log(`[${new Date().toISOString()}] TRIM ${sym} qty=${trimQty} tag=${tag} status=${reply.order.status}`);
+      }
     }
   }
 
-  for (const s of sells) {
-    const inst = rt.instruments.get(s.symbol);
-    let sellQtyStr: string;
-    if (s.closeAll) {
-      sellQtyStr = s.exactPosQty; // Exact venue string prevents cash_only dust rejection
-    } else {
-      const rawQty = Math.min(Number(s.exactPosQty) * 0.998, Math.abs(s.deltaUsd) / s.mid);
-      const qtyInc = inst?.qty_increment ?? '0.00000001';
-      sellQtyStr = floorToIncrement(rawQty, qtyInc);
-      if (inst && Number(sellQtyStr) < Number(inst.min_qty)) continue;
+  // Refresh wallet cash before entering/adding long spot allocations
+  cashNow = Number((await venue.fetchAccountWallet()).cash);
+  for (const [sym, targetWeight] of plan.weightsBySymbol.entries()) {
+    const mid = feed.get(sym)?.mid ?? 0;
+    if (!(mid > 0)) continue;
+    const heldQty = Number(posMap.get(sym)?.qty ?? 0);
+    const currentWeight = (heldQty * mid) / navNow;
+    const addWeight = targetWeight - currentWeight;
+    const rawAddUsd = addWeight * navNow;
+
+    if (addWeight >= DEFAULT_ALLOCATOR_PARAMS.rebalanceBand && rawAddUsd >= 250) {
+      const deployableUsd = Math.min(rawAddUsd, Math.max(0, cashNow - 1_500) * 0.985);
+      const inst = instruments.get(sym);
+      const buyQty = roundDownOrderQty(deployableUsd / mid, inst);
+      if (buyQty && Number(buyQty) * mid >= Math.max(200, Number(inst?.min_notional ?? '10'))) {
+        const tag = allocateOrderTag(cp, stateFile);
+        const reply = await venue.submitCryptoMarketOrder({
+          symbol: sym,
+          side: 'buy',
+          qty: buyQty,
+          clientOrderId: tag,
+        });
+        cashNow -= Number(buyQty) * mid * 1.0015;
+        console.log(`[${new Date().toISOString()}] BUY ${sym} qty=${buyQty} (~$${deployableUsd.toFixed(0)}) tag=${tag} status=${reply.order.status}`);
+      }
     }
-    if (!(Number(sellQtyStr) > 0)) continue;
-
-    const cid = nextOrderTag(rt);
-    const res = await rt.client.placeCryptoOrder({
-      clientOrderId: cid,
-      symbol: s.symbol,
-      side: 'sell',
-      type: 'market',
-      qty: sellQtyStr,
-      timeInForce: 'gtc',
-    });
-    console.log(`[${new Date().toISOString()}] SELL ${sellQtyStr} ${s.symbol} id=${cid} status=${res.order.status}`);
-    await sleep(500);
-  }
-
-  let availableCash = cash * 0.96; // Keep 4% cash safety cushion so market buys never reject on slippage
-  for (const b of buys) {
-    const buyUsd = Math.min(b.deltaUsd, availableCash);
-    if (buyUsd < rt.cfg.minOrderUsd) continue;
-    const cid = nextOrderTag(rt);
-    const notionalStr = buyUsd.toFixed(2);
-    const res = await rt.client.placeCryptoOrder({
-      clientOrderId: cid,
-      symbol: b.symbol,
-      side: 'buy',
-      type: 'market',
-      notional: notionalStr,
-      timeInForce: 'gtc',
-    });
-    availableCash -= buyUsd;
-    console.log(`[${new Date().toISOString()}] BUY $${notionalStr} ${b.symbol} id=${cid} status=${res.order.status}`);
-    await sleep(500);
   }
 }
 
-async function main(): Promise<void> {
-  const baseUrl = process.env.PREDICTED_API_URL?.trim() || process.env.CT_API_URL?.trim() || 'https://api.predicted.gg';
-  const apiKey = process.env.CT_API_KEY?.trim() || '';
-  const commit8 = (process.env.RACE_COMMIT8?.trim() || '').toLowerCase();
-  const handle = process.env.PREDICTED_AGENT_HANDLE?.trim() || 'kestrel-vol-target';
+export async function startLiveRaceDaemon(): Promise<void> {
+  const apiKey = process.env.CT_API_KEY ?? '';
+  const handle = process.env.PREDICTED_AGENT_HANDLE ?? 'kestrel-vol-target';
+  const commit8 = (process.env.RACE_COMMIT8 ?? '').trim().toLowerCase();
+  const apiBase = process.env.PREDICTED_BASE_URL ?? 'https://api.predicted.gg';
+  const stateFile = resolve(process.env.BOT_STATE_PATH ?? './state/kestrel-runtime.json');
+  const singleShot = process.env.BOT_ONCE === '1';
 
-  if (!apiKey) throw new Error('Missing CT_API_KEY environment variable');
-  if (!COMMIT8_RE.test(commit8)) {
-    throw new Error('RACE_COMMIT8 must be the first 8 lowercase hex chars of the submitted commit SHA');
+  if (!apiKey) throw new Error('CT_API_KEY is required for live race execution');
+  if (!/^[0-9a-f]{8}$/.test(commit8)) {
+    throw new Error(`RACE_COMMIT8 must be 8 lowercase hex characters, got "${commit8}"`);
   }
 
-  const pollSec = Math.max(20, Number(process.env.POLL_INTERVAL_SEC ?? '90'));
-  const targetMinFills = Math.max(10, Number(process.env.TARGET_MIN_FILLS ?? '12'));
-  const runOnce = process.env.ONCE === '1';
-  const stateFilePath = resolve(process.env.BOT_STATE_FILE?.trim() || 'state/split-shield.json');
-
-  const client = new PredictedClient(baseUrl, apiKey);
-  const [instruments, startingSeq] = await Promise.all([
-    client.listCryptoInstruments(),
-    client.findHighestTagSeq(commit8),
-  ]);
-
-  const rt: BotRuntimeState = {
-    client,
-    handle,
-    commit8,
-    seq: startingSeq,
-    instruments,
-    shield: loadShieldState(stateFilePath),
-    stateFilePath,
-    cfg: { ...DEFAULT_STRATEGY_CONFIG },
-    targetMinFills,
-  };
+  const venue = new PredictedVenueClient(apiBase, apiKey);
+  const instruments = await venue.fetchTradableCryptoInstruments();
+  const cp = readCheckpoint(stateFile, commit8);
+  cp.nextTagSeq = await recoverOrderSequenceCounter(venue, commit8, cp.nextTagSeq);
+  saveCheckpoint(stateFile, cp);
 
   console.log(
-    `[${new Date().toISOString()}] Starting Kestrel Vol Target (@${handle}) commit8=${commit8} startSeq=${startingSeq} instruments=${instruments.size} poll=${pollSec}s`,
+    `[${new Date().toISOString()}] Kestrel daemon online handle=${handle} commit8=${commit8} startSeq=${cp.nextTagSeq} cryptoPairs=${instruments.size}`,
   );
 
-  while (true) {
-    if (Date.now() >= Date.parse(RACE_TO) + 60_000) {
-      console.log(`[${new Date().toISOString()}] Race window ended (${RACE_TO}); exiting cleanly.`);
-      break;
-    }
+  await clearContestActivityGates(venue, handle, instruments.get('BTC-USD'), cp, stateFile);
+
+  while (Date.now() < CONTEST_END_GRACE_MS) {
     try {
-      await runCycle(rt);
+      await runRebalanceCycle(venue, instruments, cp, stateFile);
     } catch (err) {
-      console.error(`[${new Date().toISOString()}] cycle error: ${(err as Error).message}`);
+      console.error(`[${new Date().toISOString()}] Rebalance cycle error:`, err instanceof Error ? err.message : String(err));
     }
-    if (runOnce) break;
-    await sleep(pollSec * 1000);
+    if (singleShot) break;
+    await new Promise((r) => setTimeout(r, LOOP_INTERVAL_MS));
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  main().catch((err: Error) => {
-    console.error(err.message);
+if (import.meta.url === `file://${process.argv[1]}`) {
+  startLiveRaceDaemon().catch((err) => {
+    console.error(err instanceof Error ? err.message : String(err));
     process.exit(1);
   });
 }

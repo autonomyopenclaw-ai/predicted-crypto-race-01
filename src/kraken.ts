@@ -1,34 +1,12 @@
-// Live Kraken public market-data client (Node 22+, stdlib only, zero API keys required).
-// Supplies real-time top-of-book spreads, multi-interval OHLC bars, and L2 order-book imbalance
-// for predicted.gg's Kraken-backed crypto spot universe.
-
-export interface KrakenMapping {
-  symbol: string;
-  krakenPair: string;
-  responseKeys: string[];
-  defensive?: boolean;
+export interface PairSpec {
+  venueSymbol: string;
+  tickerKey: string;
+  ohlcQuery: string;
+  defensiveGold: boolean;
 }
 
-export const KRAKEN_UNIVERSE: readonly KrakenMapping[] = [
-  { symbol: 'BTC-USD', krakenPair: 'XXBTZUSD', responseKeys: ['XXBTZUSD', 'XBTUSD'] },
-  { symbol: 'ETH-USD', krakenPair: 'XETHZUSD', responseKeys: ['XETHZUSD', 'ETHUSD'] },
-  { symbol: 'SOL-USD', krakenPair: 'SOLUSD', responseKeys: ['SOLUSD'] },
-  { symbol: 'XRP-USD', krakenPair: 'XXRPZUSD', responseKeys: ['XXRPZUSD', 'XRPUSD'] },
-  { symbol: 'HYPE-USD', krakenPair: 'HYPEUSD', responseKeys: ['HYPEUSD'] },
-  { symbol: 'SUI-USD', krakenPair: 'SUIUSD', responseKeys: ['SUIUSD'] },
-  { symbol: 'DOGE-USD', krakenPair: 'XDGUSD', responseKeys: ['XDGUSD', 'DOGEUSD'] },
-  { symbol: 'TRX-USD', krakenPair: 'TRXUSD', responseKeys: ['TRXUSD'] },
-  { symbol: 'ALGO-USD', krakenPair: 'ALGOUSD', responseKeys: ['ALGOUSD'] },
-  { symbol: 'LTC-USD', krakenPair: 'XLTCZUSD', responseKeys: ['XLTCZUSD', 'LTCUSD'] },
-  { symbol: 'LINK-USD', krakenPair: 'LINKUSD', responseKeys: ['LINKUSD'] },
-  { symbol: 'AVAX-USD', krakenPair: 'AVAXUSD', responseKeys: ['AVAXUSD'] },
-  { symbol: 'ADA-USD', krakenPair: 'ADAUSD', responseKeys: ['ADAUSD'] },
-  { symbol: 'XLM-USD', krakenPair: 'XXLMZUSD', responseKeys: ['XXLMZUSD', 'XLMUSD'] },
-  { symbol: 'PAXG-USD', krakenPair: 'PAXGUSD', responseKeys: ['PAXGUSD'], defensive: true },
-] as const;
-
-export interface OhlcBar {
-  timeSec: number;
+export interface Candle15m {
+  tsSec: number;
   open: number;
   high: number;
   low: number;
@@ -37,153 +15,155 @@ export interface OhlcBar {
   volume: number;
 }
 
-export interface MarketSnapshot {
+export interface MarketFeedItem {
   symbol: string;
+  defensiveGold: boolean;
   bid: number;
   ask: number;
-  mid: number;
   last: number;
+  mid: number;
+  spreadFrac: number;
   vwap24h: number;
-  spreadBps: number;
-  orderBookImbalance: number; // [-1, +1] depth imbalance near touch
-  bars5m: OhlcBar[];
-  defensive: boolean;
+  depthImbalance: number;
+  candles: Candle15m[];
 }
 
-async function fetchKrakenJson<T>(path: string, timeoutMs = 10_000): Promise<T> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(`https://api.kraken.com${path}`, {
-      headers: {
-        accept: 'application/json',
-        'user-agent': 'kestrel-vol-target/1.0',
-      },
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      throw new Error(`Kraken HTTP ${res.status} on ${path}`);
-    }
-    const payload = (await res.json()) as { error?: string[]; result?: T };
-    if (payload.error && payload.error.length > 0) {
-      throw new Error(`Kraken API error on ${path}: ${payload.error.join('; ')}`);
-    }
-    if (!payload.result) {
-      throw new Error(`Kraken empty result on ${path}`);
-    }
-    return payload.result;
-  } finally {
-    clearTimeout(timer);
-  }
+export const CRYPTO_UNIVERSE: readonly PairSpec[] = [
+  { venueSymbol: 'BTC-USD', tickerKey: 'XXBTZUSD', ohlcQuery: 'XBTUSD', defensiveGold: false },
+  { venueSymbol: 'ETH-USD', tickerKey: 'XETHZUSD', ohlcQuery: 'ETHUSD', defensiveGold: false },
+  { venueSymbol: 'SOL-USD', tickerKey: 'SOLUSD', ohlcQuery: 'SOLUSD', defensiveGold: false },
+  { venueSymbol: 'XRP-USD', tickerKey: 'XXRPZUSD', ohlcQuery: 'XRPUSD', defensiveGold: false },
+  { venueSymbol: 'HYPE-USD', tickerKey: 'HYPEUSD', ohlcQuery: 'HYPEUSD', defensiveGold: false },
+  { venueSymbol: 'SUI-USD', tickerKey: 'SUIUSD', ohlcQuery: 'SUIUSD', defensiveGold: false },
+  { venueSymbol: 'DOGE-USD', tickerKey: 'XDGUSD', ohlcQuery: 'XDGUSD', defensiveGold: false },
+  { venueSymbol: 'TRX-USD', tickerKey: 'TRXUSD', ohlcQuery: 'TRXUSD', defensiveGold: false },
+  { venueSymbol: 'ALGO-USD', tickerKey: 'ALGOUSD', ohlcQuery: 'ALGOUSD', defensiveGold: false },
+  { venueSymbol: 'LTC-USD', tickerKey: 'XLTCZUSD', ohlcQuery: 'LTCUSD', defensiveGold: false },
+  { venueSymbol: 'LINK-USD', tickerKey: 'LINKUSD', ohlcQuery: 'LINKUSD', defensiveGold: false },
+  { venueSymbol: 'AVAX-USD', tickerKey: 'AVAXUSD', ohlcQuery: 'AVAXUSD', defensiveGold: false },
+  { venueSymbol: 'ADA-USD', tickerKey: 'ADAUSD', ohlcQuery: 'ADAUSD', defensiveGold: false },
+  { venueSymbol: 'XLM-USD', tickerKey: 'XXLMZUSD', ohlcQuery: 'XLMUSD', defensiveGold: false },
+  { venueSymbol: 'PAXG-USD', tickerKey: 'PAXGUSD', ohlcQuery: 'PAXGUSD', defensiveGold: true },
+];
+
+const KRAKEN_PUBLIC_API = 'https://api.kraken.com/0/public';
+const HTTP_UA = 'kestrel-vol-target/1.1';
+
+interface KrakenEnvelope<T> {
+  error: string[];
+  result: T;
 }
 
-/** Compute volume-weighted order-book imbalance within `bandBps` of mid price. */
-export function computeDepthImbalance(
-  bids: Array<[string, string, number]>,
-  asks: Array<[string, string, number]>,
-  bandBps = 20,
-): number {
-  if (bids.length === 0 || asks.length === 0) return 0;
-  const bestBid = Number(bids[0][0]);
-  const bestAsk = Number(asks[0][0]);
-  if (!(bestBid > 0 && bestAsk > 0)) return 0;
-  const mid = 0.5 * (bestBid + bestAsk);
-  const minBidPrice = mid * (1 - bandBps / 10_000);
-  const maxAskPrice = mid * (1 + bandBps / 10_000);
-
-  let bidNotional = 0;
-  for (const [pStr, qStr] of bids) {
-    const p = Number(pStr);
-    const q = Number(qStr);
-    if (p < minBidPrice) break;
-    if (p > 0 && q > 0) bidNotional += p * q;
+async function queryKraken<T>(endpoint: string): Promise<T> {
+  const res = await fetch(`${KRAKEN_PUBLIC_API}/${endpoint}`, {
+    headers: { Accept: 'application/json', 'User-Agent': HTTP_UA },
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) {
+    throw new Error(`Kraken ${endpoint} failed with HTTP ${res.status}`);
   }
-
-  let askNotional = 0;
-  for (const [pStr, qStr] of asks) {
-    const p = Number(pStr);
-    const q = Number(qStr);
-    if (p > maxAskPrice) break;
-    if (p > 0 && q > 0) askNotional += p * q;
+  const body = (await res.json()) as KrakenEnvelope<T>;
+  if (Array.isArray(body.error) && body.error.length > 0) {
+    throw new Error(`Kraken API error on ${endpoint}: ${body.error.join('; ')}`);
   }
-
-  const denom = bidNotional + askNotional;
-  return denom > 0 ? (bidNotional - askNotional) / denom : 0;
+  return body.result;
 }
 
-export async function fetchUniverseSnapshots(symbols?: readonly string[]): Promise<Map<string, MarketSnapshot>> {
-  const selected = symbols?.length
-    ? KRAKEN_UNIVERSE.filter((m) => symbols.includes(m.symbol))
-    : [...KRAKEN_UNIVERSE];
-  if (selected.length === 0) return new Map();
-
-  const pairQuery = selected.map((m) => m.krakenPair).join(',');
-  const tickerResult = await fetchKrakenJson<
-    Record<string, { a: string[]; b: string[]; c: string[]; p: string[]; v: string[] }>
-  >(`/0/public/Ticker?pair=${encodeURIComponent(pairQuery)}`);
-
-  const out = new Map<string, MarketSnapshot>();
-
-  await Promise.all(
-    selected.map(async (item) => {
-      const tickerKey = item.responseKeys.find((k) => tickerResult[k] !== undefined);
-      const t = tickerKey ? tickerResult[tickerKey] : undefined;
-      if (!t) return;
-
-      const ask = Number(t.a[0]);
-      const bid = Number(t.b[0]);
-      const last = Number(t.c[0]);
-      const vwap24h = Number(t.p[1] ?? t.p[0] ?? last);
-      if (!(bid > 0 && ask >= bid && last > 0)) return;
-      const mid = 0.5 * (bid + ask);
-      const spreadBps = ((ask - bid) / mid) * 10_000;
-
-      let bars5m: OhlcBar[] = [];
-      let orderBookImbalance = 0;
-
-      const [ohlcRes, depthRes] = await Promise.allSettled([
-        fetchKrakenJson<Record<string, unknown>>(`/0/public/OHLC?pair=${encodeURIComponent(item.krakenPair)}&interval=15`),
-        fetchKrakenJson<Record<string, { bids: Array<[string, string, number]>; asks: Array<[string, string, number]> }>>(
-          `/0/public/Depth?pair=${encodeURIComponent(item.krakenPair)}&count=15`,
-        ),
-      ]);
-
-      if (ohlcRes.status === 'fulfilled') {
-        const arrKey = Object.keys(ohlcRes.value).find((k) => k !== 'last' && Array.isArray(ohlcRes.value[k]));
-        const rawBars = arrKey ? (ohlcRes.value[arrKey] as Array<[number, string, string, string, string, string, string]>) : [];
-        bars5m = rawBars.slice(-72).map((row) => ({
-          timeSec: Number(row[0]),
-          open: Number(row[1]),
-          high: Number(row[2]),
-          low: Number(row[3]),
-          close: Number(row[4]),
-          vwap: Number(row[5]),
-          volume: Number(row[6]),
-        }));
-      }
-
-      if (depthRes.status === 'fulfilled') {
-        const depthKey = Object.keys(depthRes.value)[0];
-        const book = depthKey ? depthRes.value[depthKey] : undefined;
-        if (book) {
-          orderBookImbalance = computeDepthImbalance(book.bids ?? [], book.asks ?? [], 20);
-        }
-      }
-
-      out.set(item.symbol, {
-        symbol: item.symbol,
-        bid,
-        ask,
-        mid,
-        last,
-        vwap24h,
-        spreadBps,
-        orderBookImbalance,
-        bars5m,
-        defensive: Boolean(item.defensive),
-      });
-    }),
+async function loadCandles15m(spec: PairSpec, sinceUnix: number): Promise<Candle15m[]> {
+  const res = await queryKraken<Record<string, unknown>>(
+    `OHLC?pair=${encodeURIComponent(spec.ohlcQuery)}&interval=15&since=${sinceUnix}`,
   );
+  const rowsKey = Object.keys(res).find((k) => k !== 'last');
+  if (!rowsKey) return [];
+  const rawRows = res[rowsKey];
+  if (!Array.isArray(rawRows)) return [];
 
+  const parsed: Candle15m[] = [];
+  for (const item of rawRows) {
+    if (!Array.isArray(item) || item.length < 7) continue;
+    const open = Number(item[1]);
+    const high = Number(item[2]);
+    const low = Number(item[3]);
+    const close = Number(item[4]);
+    const vwap = Number(item[5]);
+    const volume = Number(item[6]);
+    if (close > 0 && Number.isFinite(close)) {
+      parsed.push({ tsSec: Number(item[0]), open, high, low, close, vwap, volume });
+    }
+  }
+  // Exclude the active incomplete candle at the tail
+  return parsed.length > 2 ? parsed.slice(0, -1) : parsed;
+}
+
+async function loadBookImbalance(spec: PairSpec, midPrice: number): Promise<number> {
+  try {
+    const res = await queryKraken<Record<string, { asks: [string, string, number][]; bids: [string, string, number][] }>>(
+      `Depth?pair=${encodeURIComponent(spec.ohlcQuery)}&count=20`,
+    );
+    const book = Object.values(res)[0];
+    if (!book || midPrice <= 0) return 0;
+
+    const band = 0.002; // 20 bps around mid
+    let bidNotional = 0;
+    let askNotional = 0;
+    for (const [pxRaw, szRaw] of book.bids ?? []) {
+      const px = Number(pxRaw);
+      const sz = Number(szRaw);
+      if (px >= midPrice * (1 - band)) bidNotional += px * sz;
+    }
+    for (const [pxRaw, szRaw] of book.asks ?? []) {
+      const px = Number(pxRaw);
+      const sz = Number(szRaw);
+      if (px <= midPrice * (1 + band)) askNotional += px * sz;
+    }
+    const denom = bidNotional + askNotional;
+    return denom > 0 ? Math.max(-1, Math.min(1, (bidNotional - askNotional) / denom)) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export async function loadUniverseMarketFeed(
+  specs: readonly PairSpec[] = CRYPTO_UNIVERSE,
+): Promise<Map<string, MarketFeedItem>> {
+  const joinedPairs = specs.map((s) => s.ohlcQuery).join(',');
+  const tickers = await queryKraken<Record<string, Record<string, string[]>>>(
+    `Ticker?pair=${encodeURIComponent(joinedPairs)}`,
+  );
+  const sinceSec = Math.floor(Date.now() / 1000) - 20 * 3600;
+  const out = new Map<string, MarketFeedItem>();
+
+  const jobs = specs.map(async (spec) => {
+    const t = tickers[spec.tickerKey] ?? tickers[spec.ohlcQuery];
+    if (!t) return;
+    const ask = Number(t.a?.[0] ?? 0);
+    const bid = Number(t.b?.[0] ?? 0);
+    const last = Number(t.c?.[0] ?? 0);
+    const vwap24h = Number(t.p?.[1] ?? last);
+    if (!(ask > 0 && bid > 0 && ask >= bid)) return;
+    const mid = 0.5 * (ask + bid);
+    const spreadFrac = (ask - bid) / mid;
+
+    const [candles, depthImbalance] = await Promise.all([
+      loadCandles15m(spec, sinceSec),
+      loadBookImbalance(spec, mid),
+    ]);
+    if (candles.length < 24) return;
+
+    out.set(spec.venueSymbol, {
+      symbol: spec.venueSymbol,
+      defensiveGold: spec.defensiveGold,
+      bid,
+      ask,
+      last,
+      mid,
+      spreadFrac,
+      vwap24h,
+      depthImbalance,
+      candles,
+    });
+  });
+
+  await Promise.allSettled(jobs);
   return out;
 }

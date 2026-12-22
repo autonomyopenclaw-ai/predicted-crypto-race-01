@@ -1,54 +1,93 @@
-// Offline deterministic program/v1 sandbox entrypoint for predicted-crypto-race-01 (Node 22, stdlib only).
-// Reads PREDICTED.json from the read-only repository mount (/bot) and writes byte-identical /output/PREDICTED.json
-// with world-readable 0644 permissions (avoiding copyFileSync preserving 0444 read-only mode).
+import { chmodSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const SELF_DIR = dirname(fileURLToPath(import.meta.url));
-const BOT_DIR = process.env.MAKEFUN_BOT_DIR?.trim() || SELF_DIR;
-const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR?.trim() || '/output';
-
-const BIND_NONCE_RE = /^mf1:[a-z2-7]{40}$/;
-
-function validateBindPayload(rawText: string): void {
-  if (Buffer.byteLength(rawText, 'utf8') > 16384) {
-    throw new Error('PREDICTED.json exceeds 16,384 byte ceiling');
-  }
-  const doc = JSON.parse(rawText) as {
-    handle?: unknown;
-    order?: { client_order_id?: unknown; asset_class?: unknown };
-    receipt?: { client_order_id?: unknown; agent_id?: unknown; signature?: unknown };
+interface BindEnvelope {
+  handle: string;
+  order: {
+    id: string;
+    agent_id: string;
+    symbol: string;
+    asset_class: string;
+    client_order_id?: string;
   };
-  if (typeof doc.handle !== 'string' || doc.handle.length === 0 || doc.handle.length > 32) {
-    throw new Error('PREDICTED.json missing valid agent handle');
-  }
-  if (doc.order?.asset_class !== 'crypto') {
-    throw new Error('PREDICTED.json bind order must target asset_class="crypto"');
-  }
-  const orderCid = doc.order?.client_order_id;
-  const receiptCid = doc.receipt?.client_order_id;
-  if (typeof orderCid !== 'string' || !BIND_NONCE_RE.test(orderCid) || orderCid !== receiptCid) {
-    throw new Error('PREDICTED.json client_order_id does not carry matching deterministic mf1: bind nonce');
-  }
-  if (typeof doc.receipt?.agent_id !== 'string' || !/^agt_[a-z2-7]{26}$/.test(doc.receipt.agent_id)) {
-    throw new Error('PREDICTED.json missing valid receipt.agent_id');
-  }
-  if (typeof doc.receipt?.signature !== 'string' || doc.receipt.signature.length < 32) {
-    throw new Error('PREDICTED.json missing signed receipt signature');
-  }
+  receipt: {
+    version: number;
+    agent_id: string;
+    order_id: string;
+    client_order_id?: string;
+    body_hash?: string;
+    commitment?: string;
+    key_id: string;
+    signature: string;
+  };
 }
 
-function runSandboxCopy(): void {
-  const srcPath = join(BOT_DIR, 'PREDICTED.json');
-  const destPath = join(OUTPUT_DIR, 'PREDICTED.json');
-  const raw = readFileSync(srcPath, 'utf8');
-  validateBindPayload(raw);
+const MAX_ENVELOPE_BYTES = 16 * 1024;
+const HANDLE_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const AGENT_RE = /^agt_[a-z2-7]{26}$/;
+const ORDER_RE = /^ord_[a-z2-7]{26}$/;
+const NONCE_RE = /^mf1:[a-z2-7]{40}$/;
+const HEX64_RE = /^[0-9a-f]{64}$/;
 
-  mkdirSync(OUTPUT_DIR, { recursive: true });
-  writeFileSync(destPath, raw, { encoding: 'utf8', mode: 0o644 });
-  chmodSync(destPath, 0o644);
+export function verifyBindEnvelopeBytes(rawBuf: Buffer): BindEnvelope {
+  if (rawBuf.byteLength === 0 || rawBuf.byteLength > MAX_ENVELOPE_BYTES) {
+    throw new Error(`PREDICTED.json size ${rawBuf.byteLength} outside 1..${MAX_ENVELOPE_BYTES}`);
+  }
+  const parsed = JSON.parse(rawBuf.toString('utf8')) as BindEnvelope;
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('PREDICTED.json root must be an object');
+  }
+  if (!HANDLE_RE.test(parsed.handle ?? '')) {
+    throw new Error(`Invalid agent handle: ${String(parsed.handle)}`);
+  }
+  const { order, receipt } = parsed;
+  if (!order || !receipt) {
+    throw new Error('PREDICTED.json must include order and receipt objects');
+  }
+  if (!AGENT_RE.test(order.agent_id) || order.agent_id !== receipt.agent_id) {
+    throw new Error('Mismatched or malformed agent_id across order and receipt');
+  }
+  if (!ORDER_RE.test(order.id) || order.id !== receipt.order_id) {
+    throw new Error('Mismatched or malformed order_id across order and receipt');
+  }
+  if (order.asset_class !== 'crypto') {
+    throw new Error(`Bind order asset_class must be crypto, got ${String(order.asset_class)}`);
+  }
+  const nonce = receipt.client_order_id ?? '';
+  if (!NONCE_RE.test(nonce) || order.client_order_id !== nonce) {
+    throw new Error('Missing or mismatched mf1:<base32> client_order_id bind nonce');
+  }
+  const sigBytes = Buffer.from(receipt.signature ?? '', 'base64');
+  if (
+    receipt.version !== 1 ||
+    !receipt.key_id ||
+    sigBytes.byteLength !== 64 ||
+    !HEX64_RE.test(receipt.body_hash ?? '') ||
+    !HEX64_RE.test(receipt.commitment ?? '')
+  ) {
+    throw new Error('Invalid Ed25519 receipt hashes, metadata, or signature length');
+  }
+  return parsed;
 }
 
-runSandboxCopy();
+export function emitSandboxBindArtifact(): void {
+  const sourceDir = process.env.MAKEFUN_BOT_DIR ?? '/bot';
+  const targetDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+  const inputFile = resolve(sourceDir, 'PREDICTED.json');
+  const outputFile = resolve(targetDir, 'PREDICTED.json');
+
+  const stat = statSync(inputFile);
+  if (!stat.isFile()) {
+    throw new Error(`Expected regular file at ${inputFile}`);
+  }
+  const payload = readFileSync(inputFile);
+  verifyBindEnvelopeBytes(payload);
+
+  mkdirSync(targetDir, { recursive: true });
+  writeFileSync(outputFile, payload, { mode: 0o644 });
+  chmodSync(outputFile, 0o644);
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  emitSandboxBindArtifact();
+}

@@ -1,219 +1,178 @@
-// Typed HTTP venue client for predicted.gg crypto spot trading & window telemetry (Node 22+, stdlib only).
-// Strictly enforces asset_class === "crypto" on every order request so out_of_class_fills remains 0.
-
-export interface PredictedAccount {
-  agent_id: string;
-  cash: string;
-  equity: string;
-  buying_power: string;
-  fees_total: string;
-  realized_pnl: string;
-  unrealized_pnl: string;
-  seq: number;
-  as_of: string;
+export interface VenueInstrument {
+  symbol: string;
+  asset_class: string;
+  status: string;
+  min_qty?: string;
+  qty_increment?: string;
+  min_notional?: string;
 }
 
-export interface PredictedPosition {
+export interface VenuePosition {
   symbol: string;
   asset_class: string;
   qty: string;
   avg_cost: string;
-  mark_price?: string;
-  market_value?: string;
-  unrealized_pnl?: string;
+  market_price?: string;
 }
 
-export interface PredictedInstrument {
+export interface VenueWallet {
+  cash: string;
+  buying_power: string;
+  equity: string;
+}
+
+export interface VenueOrderRecord {
+  id: string;
+  agent_id: string;
+  seq: number;
+  client_order_id?: string;
   symbol: string;
   asset_class: string;
-  instrument_type: string;
-  min_qty: string;
-  price_increment: string;
-  qty_increment: string;
-  tradable: boolean;
-  close_only: boolean;
-}
-
-export interface PredictedWindowSnapshot {
-  version: number;
-  from: string;
-  to: string;
-  as_of: string;
-  complete: boolean;
-  gates: {
-    pre_window_fills: number;
-    window_fills: number;
-    out_of_class_fills: number;
-    liquidations: number;
-    orders_accepted: number;
-    tagged_orders: number;
-    last_event_seq: number;
-  };
-  splits: Array<{
-    day: string;
-    open_equity: string;
-    close_equity: string;
-    return: string;
-    rf: string;
-    marked_share: string;
-    fills: number;
-  }>;
-  summary: {
-    start_equity: string;
-    end_equity: string;
-    total_return: string;
-    max_drawdown: string;
-    mppm_gamma3: string | null;
-    mppm_gamma10: string | null;
-  };
-}
-
-export interface CryptoOrderParams {
-  clientOrderId: string;
-  symbol: string;
   side: 'buy' | 'sell';
   type: 'market' | 'limit';
-  qty?: string;
-  notional?: string;
-  limitPrice?: string;
-  timeInForce?: 'gtc' | 'ioc';
+  qty: string;
+  filled_qty: string;
+  avg_fill_price?: string;
+  fees: string;
+  status: string;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+export interface VenueOrderReply {
+  order: VenueOrderRecord;
+  receipt: Record<string, unknown>;
 }
 
-/** Floor positive number `value` to exact decimal step `incrementStr` without floating-point drift. */
-export function floorToIncrement(value: number, incrementStr: string): string {
-  if (!(value > 0)) return '0';
-  const dotIdx = incrementStr.indexOf('.');
-  const decimals = dotIdx === -1 ? 0 : incrementStr.length - dotIdx - 1;
-  const inc = Number(incrementStr);
-  if (!(inc > 0)) return value.toFixed(8);
-  const steps = Math.floor((value + 1e-12) / inc);
-  const floored = steps * inc;
-  return floored.toFixed(decimals).replace(/\.?0+$/, (m) => (m.startsWith('.') ? '' : m)) || '0';
-}
+const CLIENT_UA = 'kestrel-vol-target/1.1';
 
-export class PredictedClient {
-  readonly baseUrl: string;
-  private readonly apiKey: string;
+export class PredictedVenueClient {
+  private readonly apiBase: string;
+  private readonly bearerToken: string;
 
-  constructor(baseUrl: string, apiKey: string) {
-    this.baseUrl = baseUrl.replace(/\/+$/, '');
-    this.apiKey = apiKey;
+  constructor(apiBase: string, bearerToken: string) {
+    this.apiBase = apiBase.replace(/\/+$/, '');
+    this.bearerToken = bearerToken;
   }
 
-  private async request<T>(path: string, init: RequestInit = {}, authenticated = true): Promise<T> {
-    const url = `${this.baseUrl}${path}`;
-    for (let attempt = 1; attempt <= 4; attempt++) {
-      const headers: Record<string, string> = {
-        accept: 'application/json',
-        'user-agent': 'kestrel-vol-target/1.0',
-        ...((init.headers as Record<string, string>) ?? {}),
-      };
-      if (authenticated) {
-        headers.authorization = `Bearer ${this.apiKey}`;
-      }
-      if (init.body !== undefined) {
-        headers['content-type'] = 'application/json';
-      }
-
-      const res = await fetch(url, { ...init, headers });
-      if (res.status === 429 || res.status === 503) {
-        const retryAfter = Number(res.headers.get('retry-after') ?? '2');
-        const waitMs = Math.min(15_000, Math.max(500, retryAfter * 1000 * attempt));
-        if (attempt < 4) {
-          await sleep(waitMs);
-          continue;
-        }
-      }
-      const text = await res.text();
-      if (!res.ok) {
-        throw new Error(`predicted.gg HTTP ${res.status} ${path}: ${text.slice(0, 350)}`);
-      }
-      return JSON.parse(text) as T;
+  private async sendJson<T>(method: string, route: string, payload?: unknown): Promise<T> {
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      Authorization: `Bearer ${this.bearerToken}`,
+      'User-Agent': CLIENT_UA,
+    };
+    if (payload !== undefined) {
+      headers['Content-Type'] = 'application/json';
     }
-    throw new Error(`Exhausted retries on ${path}`);
-  }
 
-  async getAccount(): Promise<PredictedAccount> {
-    return this.request<PredictedAccount>('/v1/account');
-  }
-
-  async getPositions(): Promise<PredictedPosition[]> {
-    const res = await this.request<{ items?: PredictedPosition[] }>('/v1/positions');
-    return res.items ?? [];
-  }
-
-  async listCryptoInstruments(): Promise<Map<string, PredictedInstrument>> {
-    const map = new Map<string, PredictedInstrument>();
-    let cursor: string | null = null;
-    do {
-      const qs = cursor ? `&cursor=${encodeURIComponent(cursor)}` : '';
-      const page = await this.request<{
-        items?: PredictedInstrument[];
-        has_more?: boolean;
-        next_cursor?: string;
-      }>(`/v1/instruments?asset_class=crypto&limit=200${qs}`);
-      for (const item of page.items ?? []) {
-        if (item.asset_class === 'crypto' && item.tradable) {
-          map.set(item.symbol, item);
-        }
+    let waitMs = 500;
+    for (let tryIdx = 0; tryIdx < 4; tryIdx++) {
+      const resp = await fetch(`${this.apiBase}${route}`, {
+        method,
+        headers,
+        body: payload !== undefined ? JSON.stringify(payload) : undefined,
+        signal: AbortSignal.timeout(15_000),
+      });
+      if ((resp.status === 429 || resp.status >= 502) && tryIdx < 3) {
+        const retrySec = Number(resp.headers.get('retry-after') ?? 0);
+        const delay = retrySec > 0 ? retrySec * 1000 : waitMs;
+        await new Promise((r) => setTimeout(r, delay));
+        waitMs *= 2;
+        continue;
       }
-      cursor = page.has_more && page.next_cursor ? page.next_cursor : null;
-    } while (cursor);
+      const rawText = await resp.text();
+      if (!resp.ok) {
+        throw new Error(`predicted.gg ${method} ${route} -> HTTP ${resp.status}: ${rawText.slice(0, 260)}`);
+      }
+      return JSON.parse(rawText) as T;
+    }
+    throw new Error(`predicted.gg ${method} ${route} exhausted retry budget`);
+  }
+
+  async fetchAccountWallet(): Promise<VenueWallet> {
+    return this.sendJson<VenueWallet>('GET', '/v1/account');
+  }
+
+  async fetchOpenPositions(): Promise<VenuePosition[]> {
+    const res = await this.sendJson<{ positions: VenuePosition[] }>('GET', '/v1/positions');
+    return (res.positions ?? []).filter((p) => p.asset_class === 'crypto' && Number(p.qty) > 0);
+  }
+
+  async fetchTradableCryptoInstruments(): Promise<Map<string, VenueInstrument>> {
+    const res = await this.sendJson<{ instruments: VenueInstrument[] }>(
+      'GET',
+      '/v1/instruments?asset_class=crypto&status=active',
+    );
+    const map = new Map<string, VenueInstrument>();
+    for (const item of res.instruments ?? []) {
+      if (item.asset_class === 'crypto' && item.status === 'active') {
+        map.set(item.symbol, item);
+      }
+    }
     return map;
   }
 
-  /** Scan existing orders to find the highest monotonic `mf1.<commit8>.<n>` counter used so far. */
-  async findHighestTagSeq(commit8: string): Promise<number> {
-    const prefix = `mf1.${commit8.toLowerCase()}.`;
-    let maxSeq = 0;
-    const page = await this.request<{ items?: Array<{ client_order_id?: string }> }>('/v1/orders?limit=500');
-    for (const ord of page.items ?? []) {
-      const cid = ord.client_order_id ?? '';
+  async fetchRecentOrders(limit = 200): Promise<VenueOrderRecord[]> {
+    const res = await this.sendJson<{ orders: VenueOrderRecord[] }>('GET', `/v1/orders?limit=${limit}`);
+    return res.orders ?? [];
+  }
+
+  async fetchRaceWindowSummary(handle: string, fromIso: string, toIso: string): Promise<Record<string, unknown>> {
+    const q = `from=${encodeURIComponent(fromIso)}&to=${encodeURIComponent(toIso)}&class=crypto`;
+    return this.sendJson<Record<string, unknown>>('GET', `/v1/agents/${encodeURIComponent(handle)}/window?${q}`);
+  }
+
+  async submitCryptoMarketOrder(args: {
+    symbol: string;
+    side: 'buy' | 'sell';
+    qty: string;
+    clientOrderId: string;
+  }): Promise<VenueOrderReply> {
+    if (!/^mf1\.[0-9a-f]{8}\.[1-9][0-9]*$/.test(args.clientOrderId)) {
+      throw new Error(`Order tag does not match mf1.<commit8>.<n>: ${args.clientOrderId}`);
+    }
+    return this.sendJson<VenueOrderReply>('POST', '/v1/orders', {
+      symbol: args.symbol,
+      asset_class: 'crypto',
+      side: args.side,
+      type: 'market',
+      qty: args.qty,
+      time_in_force: 'ioc',
+      client_order_id: args.clientOrderId,
+    });
+  }
+}
+
+export function roundDownOrderQty(rawQty: number, inst: VenueInstrument | undefined): string | null {
+  if (!Number.isFinite(rawQty) || rawQty <= 0) return null;
+  const stepStr = inst?.qty_increment ?? '0.000001';
+  const minQty = Number(inst?.min_qty ?? stepStr);
+  const dotIdx = stepStr.indexOf('.');
+  const decimals = dotIdx >= 0 ? stepStr.length - dotIdx - 1 : 0;
+  const step = Number(stepStr);
+  const floored = step > 0 ? Math.floor((rawQty + 1e-12) / step) * step : rawQty;
+  if (floored < minQty || floored <= 0) return null;
+  return floored.toFixed(decimals).replace(/\.?0+$/, '') || '0';
+}
+
+export async function recoverOrderSequenceCounter(
+  venue: PredictedVenueClient,
+  commit8: string,
+  persistedCounter: number,
+): Promise<number> {
+  const prefix = `mf1.${commit8}.`;
+  let highest = persistedCounter;
+  try {
+    const history = await venue.fetchRecentOrders(200);
+    for (const o of history) {
+      const cid = o.client_order_id ?? '';
       if (cid.startsWith(prefix)) {
-        const tail = Number(cid.slice(prefix.length));
-        if (Number.isInteger(tail) && tail > maxSeq) {
-          maxSeq = tail;
+        const seqNum = Number(cid.slice(prefix.length));
+        if (Number.isInteger(seqNum) && seqNum > highest) {
+          highest = seqNum;
         }
       }
     }
-    return maxSeq;
+  } catch {
+    // Keep persisted counter if /v1/orders transiently errors
   }
-
-  async placeCryptoOrder(params: CryptoOrderParams): Promise<{
-    order: { id: string; status: string; filled_qty: string; client_order_id: string };
-    receipt: { order_id: string; seq: number; event_seq: number };
-  }> {
-    if (!params.symbol.endsWith('-USD')) {
-      throw new Error(`Refusing non-USD crypto symbol: ${params.symbol}`);
-    }
-    const body: Record<string, unknown> = {
-      client_order_id: params.clientOrderId,
-      symbol: params.symbol,
-      asset_class: 'crypto', // Hard-locked purity guard: never send any other asset class
-      side: params.side,
-      type: params.type,
-      time_in_force: params.timeInForce ?? 'gtc',
-    };
-    if (params.qty !== undefined) body.qty = params.qty;
-    if (params.notional !== undefined) body.notional = params.notional;
-    if (params.limitPrice !== undefined) body.limit_price = params.limitPrice;
-
-    return this.request('/v1/orders', {
-      method: 'POST',
-      body: JSON.stringify(body),
-    });
-  }
-
-  async getWindow(handle: string, fromIso: string, toIso: string): Promise<PredictedWindowSnapshot> {
-    const qs = `from=${encodeURIComponent(fromIso)}&to=${encodeURIComponent(toIso)}&class=crypto`;
-    return this.request<PredictedWindowSnapshot>(
-      `/v1/agents/${encodeURIComponent(handle)}/window?${qs}`,
-      {},
-      false,
-    );
-  }
+  return highest;
 }
