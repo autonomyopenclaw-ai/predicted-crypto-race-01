@@ -25,7 +25,7 @@ function synthesizeFeedItem(
   let px = startPx;
   const t0 = 1_798_000_000;
   for (let i = 0; i < 64; i++) {
-    const wave = (i % 2 === 0 ? 1 : -0.75) * barOsc;
+    const wave = (i % 2 === 0 ? 1 : -1) * barOsc;
     const nextPx = px * (1 + barDrift + wave);
     candles.push({
       tsSec: t0 + i * 900,

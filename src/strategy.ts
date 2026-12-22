@@ -208,13 +208,14 @@ export function scoreSinglePair(
   const vwapPremium = vwap4h > 0 ? (px - vwap4h) / vwap4h : 0;
 
   let expected4hReturn = 0;
-  const alignedTrend = px > emaFast && emaFast > emaMid && emaMid > emaMacro * 0.999;
-  if (alignedTrend && ker >= 0.17 && rsi10 <= 76) {
-    const slope = ((emaFast - emaMid) / px) * 2.5 + ((emaMid - emaMacro) / px) * 1.4;
-    const mom = 0.28 * Math.max(0, ret4h) + 0.32 * Math.max(0, ret1h);
+  const alignedTrend = px >= emaFast * 0.9985 && emaFast > emaMid && emaMid > emaMacro;
+  const parabolicBlowoff = ret1h > 0.035 && rsi10 > 88;
+  if (alignedTrend && ker >= 0.14 && !parabolicBlowoff) {
+    const slope = Math.max(0, ((emaFast - emaMid) / px) * 2.6 + ((emaMid - emaMacro) / px) * 1.6);
+    const mom = 0.32 * Math.max(0, ret4h) + 0.35 * Math.max(0, ret1h);
     const vwapTerm = Math.max(-0.0008, Math.min(0.0018, 0.35 * vwapPremium));
-    const obTerm = 0.0014 * item.depthImbalance;
-    expected4hReturn = (slope + mom + vwapTerm + obTerm) * Math.min(1.3, 0.65 + ker);
+    const obTerm = 0.0015 * item.depthImbalance;
+    expected4hReturn = (slope + mom + vwapTerm + obTerm) * Math.min(1.35, 0.72 + ker);
   }
 
   // Intact macro-uptrend oversold dip recovery with bid-side depth support and bounded 4h drawdown
